@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+###############################################################################
+#
+# Made by Nishil
+#
+# Shows: hostname, kernel, default iface, gateway, public IP,
+#        per-interface MAC / IPv4 / IPv6 / up-down state, DNS.
+#
+# Run:   chmod +x netch.sh && ./netch.sh
+# Reqs:  bash. Uses ifconfig/networksetup on macOS, ip on Linux,
+#        falls back to /sys + /proc + python3 socket if neither exists.
+###############################################################################
+
+C0='\033[0m'; C1='\033[1;36m'; C2='\033[1;32m'; C3='\033[1;33m'; C4='\033[1;35m'; C5='\033[1;34m'; B='\033[1m'
+
+ART="
+${C1} _ __   ___| |_ ___| |__  ${C0}
+${C1}| '_ \\ / _ \\ __/ ___| '_ \\ ${C0}
+${C1}| | | |  __/ || (__| | | |${C0}
+${C1}|_| |_|\\___|\\__\\___|_| |_|${C0}"
+
+OS=$(uname -s)
+
+line() { printf "${C2}%-14s${C0} %s\n" "$1" "$2"; }
+
+hostname_s=$(hostname)
+kern=$(uname -r)
+
+HAS_IP=0; command -v ip >/dev/null 2>&1 && HAS_IP=1
+HAS_IFCONFIG=0; command -v ifconfig >/dev/null 2>&1 && HAS_IFCONFIG=1
+
+# default route / gateway
+if [[ "$OS" == "Darwin" ]]; then
+  gw=$(route -n get default 2>/dev/null | awk '/gateway/{print $2}')
+  defif=$(route -n get default 2>/dev/null | awk '/interface/{print $2}')
+elif [[ "$HAS_IP" == "1" ]]; then
+  gw=$(ip route 2>/dev/null | awk '/default/{print $3; exit}')
+  defif=$(ip route 2>/dev/null | awk '/default/{print $5; exit}')
+elif [[ -r /proc/net/route ]]; then
+  defif=$(awk '$2=="00000000"{print $1; exit}' /proc/net/route)
+  gwhex=$(awk '$2=="00000000"{print $3; exit}' /proc/net/route)
+  if [[ -n "$gwhex" ]]; then
+    gw=$(printf "%d.%d.%d.%d" \
+      0x${gwhex:6:2} 0x${gwhex:4:2} 0x${gwhex:2:2} 0x${gwhex:0:2})
+  fi
+fi
+
+pub_ip=$(curl -s --max-time 2 ifconfig.me 2>/dev/null)
+[[ -z "$pub_ip" || "$pub_ip" == *"<"* || "$pub_ip" == *"allowlist"* ]] && pub_ip="(unreachable)"
+
+printf "%b\n" "$ART"
+echo
+line "Host:" "$hostname_s"
+line "Kernel:" "$kern"
+line "Default IF:" "$defif"
+line "Gateway:" "$gw"
+line "Public IP:" "$pub_ip"
+echo -e "${C3}───────────────────────────────${C0}"
+
+if [[ "$OS" == "Darwin" ]]; then
+  ifaces=$(networksetup -listallhardwareports 2>/dev/null | awk '/Device/{print $2}')
+elif [[ "$HAS_IP" == "1" || "$HAS_IFCONFIG" == "1" ]]; then
+  ifaces=$(ls /sys/class/net 2>/dev/null)
+else
+  ifaces=$(ls /sys/class/net 2>/dev/null)
+fi
+
+iface_meaning() {
+  case "$1" in
+    en0)    echo "built-in Wi-Fi (or Ethernet on Wi-Fi-less Macs)";;
+    en1)    echo "built-in Ethernet, or second Wi-Fi radio";;
+    en2|en3|en4|en5) echo "USB/Thunderbolt Ethernet dongle or adapter (plug-in order)";;
+    lo0)    echo "loopback (localhost, 127.0.0.1 / ::1)";;
+    gif0)   echo "virtual 6to4 tunnel interface, usually unused";;
+    stf0)   echo "virtual 6to4 tunnel interface, usually unused";;
+    utun*)  echo "VPN / IPSec / Tailscale-style virtual tunnel";;
+    awdl0)  echo "Apple Wireless Direct Link (AirDrop/Handoff/Sidecar mesh)";;
+    llw0)   echo "low-latency WLAN, paired with awdl0";;
+    bridge0) echo "software bridge (Internet Sharing, virtualization)";;
+    anpi0|anpi1) echo "Apple neural/low-power interface, rarely user-relevant";;
+    *)      echo "";;
+  esac
+}
+seen_ifaces=()
+
+for ifc in $ifaces; do
+  [[ "$ifc" == "lo" || "$ifc" == "lo0" ]] && continue
+
+  mac=""; ipv4=""; ipv6=""; status="down"
+
+  if [[ "$OS" == "Darwin" && "$HAS_IFCONFIG" == "1" ]]; then
+    info=$(ifconfig "$ifc" 2>/dev/null)
+    [[ -z "$info" ]] && continue
+    mac=$(echo "$info" | grep -Eo '([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}' | head -1)
+    ipv4=$(echo "$info" | grep -Eo 'inet (addr:)?([0-9]{1,3}\.){3}[0-9]{1,3}' | awk '{print $2}' | grep -v '^127\.' | head -1)
+    ipv6=$(echo "$info" | grep -Eo 'inet6 [0-9a-fA-F:]+' | awk '{print $2}' | grep -v '^::1' | grep -v '^fe80' | head -1)
+    echo "$info" | grep -qi "status: active" && status="up"
+  elif [[ "$HAS_IP" == "1" ]]; then
+    info=$(ip addr show "$ifc" 2>/dev/null)
+    [[ -z "$info" ]] && continue
+    mac=$(echo "$info" | grep -Eo '([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}' | head -1)
+    ipv4=$(echo "$info" | grep -Eo 'inet ([0-9]{1,3}\.){3}[0-9]{1,3}' | awk '{print $2}' | head -1)
+    ipv6=$(echo "$info" | grep -Eo 'inet6 [0-9a-fA-F:]+' | awk '{print $2}' | grep -v '^fe80' | head -1)
+    echo "$info" | grep -q "state UP" && status="up"
+  else
+    # pure /sys + /proc fallback, no ip/ifconfig binary needed
+    [[ -r /sys/class/net/$ifc/address ]] && mac=$(cat /sys/class/net/$ifc/address)
+    [[ -r /sys/class/net/$ifc/operstate ]] && st=$(cat /sys/class/net/$ifc/operstate) && [[ "$st" == "up" ]] && status="up"
+    ipv4=$(python3 - "$ifc" <<'EOF' 2>/dev/null
+import socket, fcntl, struct, sys
+ifc = sys.argv[1].encode()
+try:
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    res = fcntl.ioctl(s.fileno(), 0x8915, struct.pack('256s', ifc[:15]))
+    print(socket.inet_ntoa(res[20:24]))
+except Exception:
+    pass
+EOF
+)
+    if [[ -r /proc/net/if_inet6 ]]; then
+      ipv6=$(awk -v ifc="$ifc" '$NF==ifc{a=$1; printf "%s:%s:%s:%s:%s:%s:%s:%s\n",substr(a,1,4),substr(a,5,4),substr(a,9,4),substr(a,13,4),substr(a,17,4),substr(a,21,4),substr(a,25,4),substr(a,29,4); exit}' /proc/net/if_inet6)
+    fi
+  fi
+
+  [[ -z "$mac" && -z "$ipv4" && -z "$ipv6" ]] && continue
+
+  scol="$C2"; [[ "$status" == "down" ]] && scol="\033[1;31m"
+
+  echo -e "${C4}${B}${ifc}${C0}  [${scol}${status}${C0}]"
+  [[ -n "$mac" ]]  && line "  MAC:" "$mac"
+  [[ -n "$ipv4" ]] && line "  IPv4:" "$ipv4"
+  [[ -n "$ipv6" ]] && line "  IPv6:" "$ipv6"
+  seen_ifaces+=("$ifc")
+done
+
+echo -e "${C3}───────────────────────────────${C0}"
+
+if [[ "$OS" == "Darwin" && ${#seen_ifaces[@]} -gt 0 ]]; then
+  echo -e "${C5}${B}Interface guide:${C0}"
+  for ifc in "${seen_ifaces[@]}"; do
+    meaning=$(iface_meaning "$ifc")
+    [[ -n "$meaning" ]] && printf "${C2}%-8s${C0} %s\n" "$ifc" "$meaning"
+  done
+  echo -e "${C3}───────────────────────────────${C0}"
+fi
+
+# DNS
+if [[ -f /etc/resolv.conf ]]; then
+  dns=$(grep '^nameserver' /etc/resolv.conf 2>/dev/null | awk '{print $2}' | paste -sd ', ' -)
+  line "DNS:" "$dns"
+fi
+
+echo -e "${C3}───────────────────────────────${C0}"
